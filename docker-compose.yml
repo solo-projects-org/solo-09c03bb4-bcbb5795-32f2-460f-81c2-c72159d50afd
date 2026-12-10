@@ -1,0 +1,24 @@
+services:
+  tokenizer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-byte-bpe-tokenizer:1.0.0
+    container_name: gsb-byte-bpe-tokenizer
+    ports:
+      # Canonical service port. The container listens on 0.0.0.0:8000.
+      - "8000:8000"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const http=require('http');const req=http.get({host:'127.0.0.1',port:Number(process.env.PORT||8000),path:'/health',timeout:3000},(r)=>{r.resume();process.exit(r.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1)})"
+      interval: 5s
+      timeout: 5s
+      start_period: 4s
+      retries: 30

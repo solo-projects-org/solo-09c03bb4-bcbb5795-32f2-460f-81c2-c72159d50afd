@@ -1,0 +1,15 @@
+{
+  "name": "gsb-byte-bpe-tokenizer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Byte-level BPE corpus-gateway tokenizer service (zero-dependency Node.js)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test:engine": "node ../tests/test_node_engine.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

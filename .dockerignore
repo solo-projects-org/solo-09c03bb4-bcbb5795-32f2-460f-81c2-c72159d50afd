@@ -1,0 +1,16 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+docker-compose.*.yml
+README.md
+app
+python_ref
+tests
+scripts
+data
+docs
+**/*.log
+**/node_modules
+npm-debug.log*
