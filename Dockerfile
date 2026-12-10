@@ -8,6 +8,7 @@ WORKDIR /app
 COPY node_service/package.json ./package.json
 COPY node_service/server.js ./server.js
 COPY node_service/tokenizer.js ./tokenizer.js
+COPY node_service/evaluator.js ./evaluator.js
 
 ENV HOST=0.0.0.0 \
     PORT=8000 \

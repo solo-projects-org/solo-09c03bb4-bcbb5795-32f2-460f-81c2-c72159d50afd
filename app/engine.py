@@ -787,36 +787,47 @@ def _apply_limit(records: Sequence[Tuple[int, bytes]], limit: Optional[int],
         limit_value = limit
         byte_mode = False
 
-    candidate_bytes = b"".join(payload for _, payload in candidate)
+    # Whole-character rollback fixpoint. The retained records are a prefix
+    # partition of the original byte buffer, so their payloads concatenate to
+    # the exact retained byte span. Repeatedly drop whole trailing tokens while
+    # that concatenation is not strict UTF-8 ending on a character boundary.
+    # Re-checking the concatenation itself matters when a merged token spans a
+    # character boundary: removing only the token covering the raw defect can
+    # leave the kept payloads still illegal, requiring further rollback.
     kept_count = len(candidate)
-    fallback = 0
-    restored = ""
-    try:
-        restored = candidate_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        # The candidate is a prefix of the original valid UTF-8 text, so the
-        # only possible defect is a trailing incomplete multibyte sequence whose
-        # lead byte is at exc.start.  Drop whole tokens intersecting that tail.
-        cut = exc.start
-        cumulative = 0
-        first_bad = len(candidate)
-        for idx, (_tid, payload) in enumerate(candidate):
-            span_end = cumulative + len(payload)
-            if span_end > cut:  # this token contains (or starts after) cut
-                first_bad = idx
-                break
-            cumulative = span_end
-        kept_records = candidate[:first_bad]
-        kept_bytes = b"".join(payload for _, payload in kept_records)
-        # kept_bytes is guaranteed a valid character-aligned prefix.
-        restored = kept_bytes.decode("utf-8", errors="strict")
-        kept_count = len(kept_records)
-        fallback = len(candidate) - kept_count
+    while kept_count > 0:
+        kept_bytes = b"".join(payload for _, payload in candidate[:kept_count])
+        try:
+            kept_bytes.decode("utf-8", errors="strict")
+            break
+        except UnicodeDecodeError:
+            kept_count -= 1
+    fallback = len(candidate) - kept_count
+    restored = b"".join(payload for _, payload in candidate[:kept_count]).decode("utf-8")
 
     ids = [tid for tid, _ in candidate[:kept_count]]
     return TokenResult(total=total, ids=ids, fallback=fallback,
                        restored_text=restored, limit=limit_value,
                        byte_limited=byte_mode)
+
+
+def encode_buffer_to_records(data: bytes, state: TokenizerState) -> List[Tuple[int, bytes]]:
+    """Encode a raw UTF-8 byte buffer (possibly assembled from shards) with the
+    same special-first + BPE pipeline as text input."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TokenizerError("buffer must be bytes", 400, "bad_bytes")
+    text = bytes(data).decode("utf-8", errors="strict")
+    return _split_special_and_encode(text, state.specials, state.table)
+
+
+def truncate_buffer_records(data: bytes, records: Sequence[Tuple[int, bytes]],
+                            limit: Optional[int]) -> Tuple[List[int], int, int]:
+    """Return (retained_ids, kept_count, fallback) for a token-count limit.
+    The retained payloads are validated as exact, well-formed UTF-8."""
+    if limit is None:
+        return [tid for tid, _ in records], len(records), 0
+    result = _apply_limit(records, limit, None)
+    return result.ids, len(result.ids), result.fallback
 
 
 def tokenize_text(text: Any, state: TokenizerState,

@@ -186,9 +186,113 @@ curl -s localhost:8000/api/tokenize -d '{"texts":["测"],"limit":2}'
   （均可带 `/api`、`/api/v1` 前缀，GET 读取 / POST|PUT 加载）
 - 特殊词元：`/special-tokens /special_tokens /specials /special`
 - 分词：`/tokenize /tokenise /encode /tokens /bpe /segment`
+- 滑窗评估：`/eval/sessions`、`/ppl/sessions`、`/perplexity/sessions`（见下节）
 - 重置：`POST /reset` 或 `DELETE /api/state`（清空到初始态，仅供测试）
 
 服务还对所有响应带 `Access-Control-Allow-Origin: *` 并响应 `OPTIONS`。
+
+## 滑窗困惑度评估 API
+
+分片计算困惑度时，逐片硬切、重叠窗或热更词表都容易把结果算偏。本服务提供
+**会话化滑窗评估**：建会话时冻结当前词表（合并表 + 特殊词元 + 修订号），之后的
+热更新不影响任何在途会话；微批按篇号/片号收片，补齐后一次性收尾。
+
+### 词表与嵌入（建会话时锁定）
+
+- **基础词**：字节 `0..255`，建会话时必须给出恰好 `256 × D` 的有限浮点嵌入表。
+- **合并词**：合并输出 ID 的嵌入 = 两条规则输入嵌入的**逐维均值**（规则按秩
+  拓扑有序，输入一定已存在）。
+- **特殊词**：把特殊词的字面量**仅按合并表**分词（不使用特殊 trie），其嵌入 =
+  这些组成词嵌入的均值。
+- 在用词表 = 256 个字节 + 全部合并输出 + 全部特殊词，softmax 始终在**整张在用
+  词表**上计算。
+
+### 滑窗与目标
+
+窗口起点为 `0, S, 2S, …`（起点仍落在序列内），窗 `k` 覆盖
+`[kS, min(kS+W, L))`。对每个目标位置 `i ≥ 1`，取**首个覆盖它的窗口**
+（`k = max(0, ceil((i-W+1)/S))`），上下文为该窗内 `i` 之前词元嵌入的均值，损失
+为在用词表上的负对数 softmax：
+
+```
+nll_i = log( Σ_v exp(⟨e_v, c⟩) ) − ⟨e_{x_i}, c⟩
+```
+
+上下文均值由嵌入前缀和求得，单篇复杂度 `O(L·D)`，**与 W、S 无关**。保留词元
+不足 2 个的篇没有目标，损失与目标数都计 0（篇均损失定义为 0）。全局均损按
+**总目标数加权**。所有求和用 Kahan 补偿，乱序/重传得到的汇总一致（差 ≤ 1e-9）。
+
+### 端点
+
+**`POST /api/eval/sessions`** —— 建会话（201）
+
+```json
+{
+  "byte_embeddings": [[0.0], [0.0], "...共 256 行..."],
+  "dim": 1,
+  "window": 4,
+  "stride": 2,
+  "limit": 5
+}
+```
+
+- `window`（W）须为 ≥2 整数；`stride`（S）须满足 `1 ≤ S < W`；`limit` 可选，
+  给出则对每篇先做**整字回退截断**再评估（截断后不足 2 词即无目标）。
+- 字段别名：`dim/d`、`window/w`、`stride/step/s`、`limit/max_tokens`、
+  `byte_embeddings/embeddings/E` 等。
+- 非法 W/S、嵌入行数不是 256、行宽与 `dim` 不符、出现 NaN/Infinity 等一律 `400`
+  拒收，且不会创建任何会话。响应回显 `session_id`、锁定的 `revision`、
+  `merge_revision` 与 `vocab_size`。
+
+**`POST /api/eval/sessions/:id/batches`** —— 微批收片（原子提交）
+
+```json
+{"records": [
+  {"mask": 1, "doc": 0, "part": 0, "total": 2, "text": "..."},
+  {"mask": 1, "doc": 0, "part": 1, "total": 2, "bytes": "<base64>"},
+  {"mask": 0, "doc": 1, "part": 0, "total": 1, "text": "忽略"}
+]}
+```
+
+- 每条含 `mask`(0/1，缺省 1)、`doc`（篇号）、`part`（片号 `0..M-1`）、
+  `total`（总片数 M，须 `part < total`）与 `text`。
+- `mask=0` 的记录直接忽略（不校验其余字段、不占片）。
+- 分片可在**任意字节边界**切（包括多字节字符中间）：JSON 字符串无法承载半个
+  字符，这种切分用可选的 base64 `bytes`（别名 `b64/base64`）传输；收尾时按
+  part 顺序做**字节拼接**后再整体分词。
+- 同一 `(doc, part)` 用相同内容重传按去重处理、只计一次；内容不同（哈希冲突）
+  或同篇 `total` 不一致 → `409` 整批拒收；`part≥total`、非法 mask、缺字段等 →
+  `400` 整批拒收。**整批原子**：任一条非法，本批所有条目都不落库，会话保持原态。
+- 响应给出 `accepted / duplicates / ignored_masked / docs`。
+
+**`POST /api/eval/sessions/:id/finalize`** —— 收尾（幂等）
+
+- 任一篇缺片 → `409 missing_shards`（响应附最多 32 个缺口），会话原样保留，补齐
+  后可再次收尾。成功后会话标记为已完成，重复收尾返回同一份缓存结果；完成后再
+  收片会被 `409` 拒绝。
+- 响应每篇给出 `doc / parts / input_bytes / total_tokens / retained / targets /
+  loss / avg_loss`，顶层给出 `total_docs / total_targets / total_loss /
+  avg_loss`（按总目标数加权的全局均损；全部无目标时为 0）。
+
+另有 `GET /api/eval/sessions`（列出会话）、`GET /api/eval/sessions/:id`（收片
+状态）、`DELETE /api/eval/sessions/:id`（删除）。路径前缀 `/api`、`/api/v1` 与
+根 `/eval`、`/ppl`、`/perplexity` 均可。
+
+### 任务书示例
+
+合并 `(173,230)->256`、特殊 `中测a -> 300`，256×1 嵌入表中仅 `E[173]=12`（其余
+0），则 `E[256]=6`、`E[300]=1`（`中测a` 仅按合并表分词为
+`[228,184,256,181,139,97]` 的均值）。取 `W=4,S=2,limit=5`，收
+`b中测a中`（拆两片）与 `a中测留5` 两篇：第一篇保留 5 词、4 个目标，第二篇 10
+词被整字回退截断到 1 词、无目标，全局加权均损 **5.847877**（容差 1e-5）。
+
+```bash
+# 1) 锁词表
+curl -s localhost:8000/api/merge-table -d '{"rules":[[173,230,256]]}'
+curl -s localhost:8000/api/special-tokens -d '{"add":{"中测a":300}}'
+# 2) 建会话（embeddings 为 256 个 [0]，第 173 行换成 [12]）
+# 3) /batches 收片 -> 4) /finalize 取 avg_loss
+```
 
 ## 性能与内存（本机实测）
 
@@ -214,6 +318,18 @@ node scripts/bench_node.mjs --mode inproc --profile all
 Python 参考实现（`app/`，同样算法、含 400 例随机朴素对拍）在该规模约 1.6–2.3s，
 故 Compose 主服务选用 Node。
 
+### 滑窗评估的耗时与内存
+
+复现：`node --expose-gc tests/bench_eval.mjs`。
+
+- **耗时与 W/S 无关**：上下文均值走嵌入前缀和，单篇 `O(L·D)`；同一条序列在
+  `W=2…1024` 间的实测耗时基本持平（波动来自 JIT，无随窗增长的趋势）。
+- **1000 量级词表不溢出**：softmax 先平移最大值再取指数，大嵌入幅度下损失仍有限。
+- **64 MiB 流内存**：分片以字节载荷留存，每篇只在收尾时拼接一次、逐篇释放划痕
+  数组；实测 64 MiB 分片流相对其原始载荷的常驻增量约 6–7 MiB，远低于 32 MiB 预算。
+- 汇总求和用 Kahan 补偿，乱序/重传的全局结果差 ≤ 1e-9。
+
+
 ## 测试
 
 ```bash
@@ -223,9 +339,22 @@ node tests/test_node_engine.mjs
 # 引擎语义 + 400 例对拍（Python 参考）
 python3 -I tests/test_engine.py
 
-# 真实起服务的 51 项 HTTP 契约测试（规格全流程 / 原子拒收 / 别名 / 并发）
+# 真实起服务的 HTTP 契约测试（规格全流程 / 原子拒收 / 别名 / 并发）
 python3 -I tests/test_http.py --node          # 测 Node 服务（默认端口 8123）
 python3 -I tests/test_http.py                 # 测 Python 参考服务
+
+# 滑窗评估 API 的 45 项 HTTP 契约（任务书数值 / 分片 / 原子拒收 / 热更隔离 /
+# 幂等收尾 / 乱序重传 / 路由别名），Node 与 Python 双实现各跑一遍
+python3 -I tests/test_eval_http.py                       # Node（端口 8201）
+SERVER_KIND=python EVAL_TEST_PORT=8202 \
+  python3 -I tests/test_eval_http.py                     # Python 参考
+
+# 跨语言对拍：分词 240 例、滑窗评估 60 例（Python 出基准，Node 复算）
+python3 -I tests/cross_diff_gen.py && node tests/cross_diff.mjs
+python3 -I tests/eval_cross_gen.py && node tests/eval_cross.mjs
+
+# 滑窗评估性能/内存：W/S 无关耗时、1000 词表不溢出、64 MiB 流内存增量 ≤ 32 MiB
+node --expose-gc tests/bench_eval.mjs
 ```
 
 ## 目录
@@ -235,10 +364,11 @@ Dockerfile              # node:22-slim 镜像
 docker-compose.yml      # 一键启动，8000 端口 + 健康检查
 .dockerignore
 node_service/
-  tokenizer.js          # 合并表校验、特殊词元 trie、堆+链表 BPE、UTF-8 回退
+  tokenizer.js          # 合并表校验、特殊词元 trie、堆+链表 BPE、整字回退截断
+  evaluator.js          # 滑窗评估会话：锁词表、嵌入均值、滑窗 NLL、微批/收尾
   server.js             # 零依赖 HTTP 服务、路由/别名、批次快照、流式响应
   package.json
-app/                    # 等价 Python 参考实现（engine.py / server.py）
-tests/                  # 引擎对拍与 HTTP 契约测试
+app/                    # 等价 Python 参考实现（engine.py / evaluator.py / server.py）
+tests/                  # 引擎对拍、HTTP 契约、跨语言对拍与性能基准
 scripts/                # 性能/内存基准（bench.py / bench_node.mjs）
 ```

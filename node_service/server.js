@@ -16,6 +16,12 @@ const {
   tokenizeText,
   resultToDict,
 } = require("./tokenizer");
+const {
+  EvalSessionStore,
+  buildVocabulary,
+  compileByteEmbeddings,
+  asPositiveInt,
+} = require("./evaluator");
 
 const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const FULL_ALIAS_MAX_IDS = 16384; // emit heavy array aliases only below this total
@@ -24,6 +30,7 @@ const PORT = Number(process.env.PORT || 8000);
 
 let state = new TokenizerState();
 let tableRevision = 0;
+const evalStore = new EvalSessionStore();
 
 // ---------------------------------------------------------------- payloads
 
@@ -158,6 +165,44 @@ function routeKind(method, pathname) {
   if (inList(TOKENIZE_SUFFIXES)) return "tokenize";
   if (inList(STATE_SUFFIXES)) return "state";
   return "unknown";
+}
+
+// ----------------------------------------------------------- eval (ppl) routes
+
+// Recognise sliding-window evaluation paths. Returns null for unrelated paths,
+// otherwise {action, sessionId}. Supported shapes (with or without /api[/v1]):
+//   POST   /eval/sessions                         create a session
+//   GET    /eval/sessions                         list sessions
+//   POST   /eval/sessions/:id/batches             ingest a micro-batch
+//   POST   /eval/sessions/:id/finalize            compute and return metrics
+//   GET    /eval/sessions/:id                     session status
+//   DELETE /eval/sessions/:id                     delete a session
+// Flat aliases /eval/session(s), /ppl/session(s), /perplexity/session(s).
+function evalRoute(method, pathname) {
+  const p = normalizePath(pathname);
+  const q = stripApiPrefix(p);
+  const tail = q.replace(/^\//, "").toLowerCase();
+  const parts = tail.split("/").filter(Boolean);
+  if (parts.length === 0) return null;
+  const root = parts[0];
+  if (!["eval", "ppl", "perplexity"].includes(root)) return null;
+
+  // /eval or /eval/sessions
+  if (parts.length <= 2 && (parts.length === 1 ||
+      ["sessions", "session"].includes(parts[1]))) {
+    return { action: "collection", sessionId: null };
+  }
+  // /eval/sessions/:id[/batches|/finalize|/result|/results]
+  const sid = decodeURIComponent(parts[parts.length >= 3 ? 2 : 1]);
+  const leaf = parts[parts.length - 1];
+  if (leaf === "batches" || leaf === "batch" || leaf === "shards" || leaf === "ingest") {
+    return { action: "batches", sessionId: sid };
+  }
+  if (leaf === "finalize" || leaf === "finish" || leaf === "result" || leaf === "results" || leaf === "score") {
+    return { action: "finalize", sessionId: sid };
+  }
+  // /eval/sessions/:id
+  return { action: "one", sessionId: sid };
 }
 
 // ---------------------------------------------------------------- http utils
@@ -341,7 +386,147 @@ async function handleSpecialBatch(req, res, deleteStyle = false) {
 function handleReset(res) {
   state = new TokenizerState();
   tableRevision = 0;
+  evalStore.clear();
   sendJson(res, { ok: true, revision: 0, merge_rule_count: 0, special_token_count: 0 });
+}
+
+// ------------------------------------------------------------- eval handlers
+
+const EVAL_EMB_KEYS = ["byte_embeddings", "byte_embedding", "byte_table", "embeddings", "embedding", "E", "bytes"];
+const EVAL_DIM_KEYS = ["dim", "d", "embedding_dim", "dimension", "D"];
+const EVAL_WINDOW_KEYS = ["window", "window_size", "w", "context_window"];
+const EVAL_STRIDE_KEYS = ["stride", "step", "s"];
+const EVAL_LIMIT_KEYS = ["limit", "max_tokens", "max_len", "token_limit", "cap"];
+const EVAL_RECORD_KEYS = ["records", "items", "shards", "batch", "data", "entries", "micro_batches", "microbatches"];
+
+function evalFirstKey(obj, keys) {
+  for (const k of keys) if (obj[k] !== undefined && obj[k] !== null) return obj[k];
+  return undefined;
+}
+
+function handleEvalCreate(req, res) {
+  return readBody(req).then((raw) => {
+    const payload = parseJsonBuffer(raw);
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new TokenizerError("eval session creation requires a JSON object", 400, "bad_body");
+    }
+    const dim = asPositiveInt(evalFirstKey(payload, EVAL_DIM_KEYS), "dim", { min: 1, max: 4096 });
+    const embRaw = evalFirstKey(payload, EVAL_EMB_KEYS);
+    if (embRaw === undefined) throw new TokenizerError("byte_embeddings (256 x D rows) are required", 400, "bad_embedding");
+    const window = asPositiveInt(evalFirstKey(payload, EVAL_WINDOW_KEYS), "window", { min: 2, max: 1_000_000 });
+    const stride = asPositiveInt(evalFirstKey(payload, EVAL_STRIDE_KEYS), "stride", { min: 1, max: 1_000_000 });
+    if (stride >= window) {
+      throw new TokenizerError(`stride (${stride}) must satisfy 1 <= stride < window (${window})`, 400, "bad_param");
+    }
+    let limit = null;
+    const limitRaw = evalFirstKey(payload, EVAL_LIMIT_KEYS);
+    if (limitRaw !== null && limitRaw !== undefined) {
+      limit = asPositiveInt(limitRaw, "limit", { min: 1, max: 1_000_000_000 });
+    }
+    const byteEmb = compileByteEmbeddings(embRaw, dim);
+
+    // Immutable snapshot: capture the current state object. Node is
+    // single-threaded and every subsequent mutation replaces `state` rather
+    // than mutating it, so this reference stays a consistent frozen view; hot
+    // updates therefore never affect an in-flight session.
+    const snap = state;
+    const model = buildVocabulary(snap, byteEmb, dim);
+    const session = evalStore.create(snap, model, {
+      window, stride, limit, mergeRevision: tableRevision,
+    });
+    sendJson(res, {
+      ok: true,
+      session_id: session.id,
+      id: session.id,
+      dim,
+      window,
+      stride,
+      limit,
+      revision: snap.revision,
+      merge_revision: tableRevision,
+      vocab_size: model.vocab.length,
+      byte_rows: 256,
+      merge_ids: snap.table.rules.map((r) => r.out),
+      special_ids: [...snap.specials.idToText.keys()],
+    }, 201);
+  });
+}
+
+function handleEvalList(res) {
+  const items = [...evalStore.sessions.values()].map((s) => ({
+    session_id: s.id,
+    revision: s.revision,
+    merge_revision: s.mergeRevision,
+    window: s.window,
+    stride: s.stride,
+    limit: s.limit,
+    docs: s.docs.size,
+    created_at: s.createdAt,
+  }));
+  sendJson(res, { ok: true, count: items.length, sessions: items });
+}
+
+function handleEvalBatches(req, res, sessionId) {
+  return readBody(req).then((raw) => {
+    const payload = parseJsonBuffer(raw);
+    if (payload === null || typeof payload !== "object") {
+      throw new TokenizerError("eval batch requires a JSON object with records", 400, "bad_body");
+    }
+    let records = evalFirstKey(payload, EVAL_RECORD_KEYS);
+    if (records === undefined && Array.isArray(payload)) records = payload;
+    if (!Array.isArray(records)) {
+      throw new TokenizerError("eval batch must contain a records array", 400, "bad_records");
+    }
+    const session = evalStore.get(sessionId);
+    const info = session.ingest(records); // atomic; throws -> session untouched
+    sendJson(res, {
+      ok: true,
+      session_id: session.id,
+      accepted: info.accepted,
+      duplicates: info.duplicates,
+      ignored_masked: info.ignored,
+      docs: info.docs,
+    });
+  });
+}
+
+function sessionStatus(session) {
+  let complete = 0;
+  let shardCount = 0;
+  let bytes = 0;
+  for (const doc of session.docs.values()) {
+    shardCount += doc.shards.size;
+    bytes += doc.bytes;
+    if (doc.shards.size === doc.total) complete++;
+  }
+  return {
+    session_id: session.id,
+    revision: session.revision,
+    merge_revision: session.mergeRevision,
+    window: session.window,
+    stride: session.stride,
+    limit: session.limit,
+    docs: session.docs.size,
+    complete_docs: complete,
+    shards: shardCount,
+    buffered_bytes: bytes,
+  };
+}
+
+function handleEvalStatus(res, sessionId) {
+  const session = evalStore.get(sessionId);
+  sendJson(res, { ok: true, ...sessionStatus(session) });
+}
+
+function handleEvalFinalize(res, sessionId) {
+  const session = evalStore.get(sessionId);
+  const result = session.finalize(); // throws (missing shards) -> state preserved
+  sendJson(res, { ok: true, ...result });
+}
+
+function handleEvalDelete(res, sessionId) {
+  const session = evalStore.delete(sessionId); // throws if unknown
+  sendJson(res, { ok: true, deleted: session.id, remaining: evalStore.sessions.size });
 }
 
 async function handleTokenizeAsync(req, res) {
@@ -450,6 +635,36 @@ const server = http.createServer(async (req, res) => {
     const kind = routeKind(req.method, req.url);
     if (req.method === "OPTIONS") { sendJson(res, { ok: true }, 204); return; }
     if (req.method === "HEAD") { sendJson(res, { ok: true }, 200); return; }
+
+    // Sliding-window evaluation API (sessions + micro-batches + finalize).
+    const ev = evalRoute(req.method, req.url);
+    if (ev) {
+      if (ev.action === "collection") {
+        if (req.method === "POST") return await handleEvalCreate(req, res);
+        if (req.method === "GET") return handleEvalList(res);
+        return sendJson(res, { ok: false, error: `method ${req.method} not supported on eval session collection`,
+          code: "method_not_allowed" }, 405);
+      }
+      if (ev.action === "batches") {
+        if (req.method !== "POST" && req.method !== "PUT") {
+          return sendJson(res, { ok: false, error: "eval batches require POST/PUT", code: "method_not_allowed" }, 405);
+        }
+        return await handleEvalBatches(req, res, ev.sessionId);
+      }
+      if (ev.action === "finalize") {
+        if (req.method !== "POST" && req.method !== "PUT" && req.method !== "GET") {
+          return sendJson(res, { ok: false, error: "eval finalize requires POST/PUT", code: "method_not_allowed" }, 405);
+        }
+        return handleEvalFinalize(res, ev.sessionId);
+      }
+      if (ev.action === "one") {
+        if (req.method === "GET") return handleEvalStatus(res, ev.sessionId);
+        if (req.method === "DELETE") return handleEvalDelete(res, ev.sessionId);
+        if (req.method === "POST" || req.method === "PUT") return handleEvalFinalize(res, ev.sessionId);
+        return sendJson(res, { ok: false, error: `method ${req.method} not supported on eval session`,
+          code: "method_not_allowed" }, 405);
+      }
+    }
 
     if (req.method === "GET") {
       if (kind === "health") return handleHealth(res);

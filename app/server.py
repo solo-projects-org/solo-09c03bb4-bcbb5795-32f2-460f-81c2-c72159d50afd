@@ -41,6 +41,12 @@ from engine import (  # noqa: E402
     normalize_special_entries,
     tokenize_text,
 )
+from evaluator import (  # noqa: E402
+    EvalSessionStore,
+    build_vocabulary,
+    compile_byte_embeddings,
+    as_positive_int,
+)
 
 MAX_BODY_BYTES = 128 * 1024 * 1024  # generous; benchmark batch is ~1 MiB
 
@@ -48,6 +54,7 @@ STATE_LOCK = threading.RLock()
 STATE: TokenizerState = TokenizerState()
 TABLE_REVISION = 0
 TABLE_REVISION_LOCK = threading.Lock()
+EVAL_STORE = EvalSessionStore()
 
 # ---------------------------------------------------------------------------
 # Request normalization
@@ -224,6 +231,33 @@ def route_kind(method: str, path: str) -> str:
     return "unknown"
 
 
+# Sliding-window evaluation paths (with or without /api[/v1] prefixes).
+def eval_route(path: str):
+    p = normalize_path(path)
+    q = strip_api_prefix(p)
+    tail = q.lstrip("/").lower()
+    parts = [x for x in tail.split("/") if x]
+    if not parts or parts[0] not in ("eval", "ppl", "perplexity"):
+        return None
+    if len(parts) <= 2 and (len(parts) == 1 or parts[1] in ("sessions", "session")):
+        return {"action": "collection", "session_id": None}
+    sid = parts[2] if len(parts) >= 3 else parts[1]
+    leaf = parts[-1]
+    if leaf in ("batches", "batch", "shards", "ingest"):
+        return {"action": "batches", "session_id": sid}
+    if leaf in ("finalize", "finish", "result", "results", "score"):
+        return {"action": "finalize", "session_id": sid}
+    return {"action": "one", "session_id": sid}
+
+
+EVAL_EMB_KEYS = ("byte_embeddings", "byte_embedding", "byte_table", "embeddings", "embedding", "e", "E", "bytes")
+EVAL_DIM_KEYS = ("dim", "d", "D", "embedding_dim", "dimension")
+EVAL_WINDOW_KEYS = ("window", "window_size", "w", "context_window")
+EVAL_STRIDE_KEYS = ("stride", "step", "s")
+EVAL_LIMIT_KEYS = ("limit", "max_tokens", "max_len", "token_limit", "cap")
+EVAL_RECORD_KEYS = ("records", "items", "shards", "batch", "data", "entries", "micro_batches", "microbatches")
+
+
 # ---------------------------------------------------------------------------
 # Handler
 # ---------------------------------------------------------------------------
@@ -308,8 +342,52 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json({"ok": True}, 200)
 
+    def _dispatch_eval(self, method: str) -> bool:
+        """Handle an eval route; return True when the request was an eval path."""
+        ev = eval_route(self.path)
+        if ev is None:
+            return False
+        action = ev["action"]
+        sid = ev["session_id"]
+        if action == "collection":
+            if method == "POST":
+                self._handle_eval_create()
+            elif method == "GET":
+                self._handle_eval_list()
+            else:
+                self._send_json({"ok": False, "code": "method_not_allowed",
+                                 "error": f"method {method} not supported on eval session collection"}, 405)
+            return True
+        if action == "batches":
+            if method in ("POST", "PUT"):
+                self._handle_eval_batches(sid)
+            else:
+                self._send_json({"ok": False, "code": "method_not_allowed",
+                                 "error": "eval batches require POST/PUT"}, 405)
+            return True
+        if action == "finalize":
+            if method in ("POST", "PUT", "GET"):
+                self._handle_eval_finalize(sid)
+            else:
+                self._send_json({"ok": False, "code": "method_not_allowed",
+                                 "error": "eval finalize requires POST/PUT"}, 405)
+            return True
+        # action == "one"
+        if method == "GET":
+            self._handle_eval_status(sid)
+        elif method == "DELETE":
+            self._handle_eval_delete(sid)
+        elif method in ("POST", "PUT"):
+            self._handle_eval_finalize(sid)
+        else:
+            self._send_json({"ok": False, "code": "method_not_allowed",
+                             "error": f"method {method} not supported on eval session"}, 405)
+        return True
+
     def do_GET(self):
         try:
+            if self._dispatch_eval("GET"):
+                return
             kind = route_kind("GET", self.path)
             if kind == "health":
                 self._handle_health()
@@ -331,6 +409,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if self._dispatch_eval("POST"):
+                return
             kind = route_kind("POST", self.path)
             if kind == "merge":
                 self._handle_merge_load()
@@ -353,6 +433,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         try:
+            if self._dispatch_eval("PUT"):
+                return
             kind = route_kind("PUT", self.path)
             if kind == "merge":
                 self._handle_merge_load()
@@ -368,6 +450,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         try:
+            if self._dispatch_eval("DELETE"):
+                return
             kind = route_kind("DELETE", self.path)
             if kind == "specials":
                 # Accept DELETE with a JSON body {"remove": [...]} or ?remove=a,b.
@@ -528,7 +612,82 @@ class Handler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             STATE = TokenizerState()
             TABLE_REVISION = 0
+            EVAL_STORE.clear()
         self._send_json({"ok": True, "revision": 0, "merge_rule_count": 0, "special_token_count": 0})
+
+    # -- sliding-window evaluation -----------------------------------------
+    def _first_eval_key(self, payload: dict, keys):
+        for k in keys:
+            if k in payload and payload[k] is not None:
+                return payload[k]
+        return None
+
+    def _handle_eval_create(self):
+        payload = self._read_json()
+        if not isinstance(payload, dict):
+            raise TokenizerError("eval session creation requires a JSON object", 400, "bad_body")
+        dim = as_positive_int(self._first_eval_key(payload, EVAL_DIM_KEYS), "dim", minimum=1, maximum=4096)
+        emb_raw = self._first_eval_key(payload, EVAL_EMB_KEYS)
+        if emb_raw is None:
+            raise TokenizerError("byte_embeddings (256 x D rows) are required", 400, "bad_embedding")
+        window = as_positive_int(self._first_eval_key(payload, EVAL_WINDOW_KEYS), "window", minimum=2, maximum=10 ** 6)
+        stride = as_positive_int(self._first_eval_key(payload, EVAL_STRIDE_KEYS), "stride", minimum=1, maximum=10 ** 6)
+        if stride >= window:
+            raise TokenizerError(f"stride ({stride}) must satisfy 1 <= stride < window ({window})",
+                                 400, "bad_param")
+        limit_raw = self._first_eval_key(payload, EVAL_LIMIT_KEYS)
+        limit = None if limit_raw is None else as_positive_int(limit_raw, "limit", minimum=1, maximum=10 ** 9)
+        byte_emb = compile_byte_embeddings(emb_raw, dim)
+        with STATE_LOCK:
+            snap = STATE  # immutable snapshot; later updates replace STATE
+            model = build_vocabulary(snap, byte_emb, dim)
+            session = EVAL_STORE.create(snap, model, {
+                "window": window, "stride": stride, "limit": limit,
+                "merge_revision": TABLE_REVISION})
+        self._send_json({
+            "ok": True,
+            "session_id": session.id,
+            "id": session.id,
+            "dim": dim,
+            "window": window,
+            "stride": stride,
+            "limit": limit,
+            "revision": snap.revision,
+            "merge_revision": TABLE_REVISION,
+            "vocab_size": len(model.vocab),
+            "byte_rows": 256,
+            "merge_ids": [r.out for r in snap.table.rules],
+            "special_ids": list(snap.specials.id_to_text.keys()),
+        }, 201)
+
+    def _handle_eval_list(self):
+        self._send_json({"ok": True, "count": len(EVAL_STORE.sessions), "sessions": EVAL_STORE.list()})
+
+    def _handle_eval_batches(self, session_id: str):
+        payload = self._read_json()
+        if not isinstance(payload, dict):
+            raise TokenizerError("eval batch requires a JSON object with records", 400, "bad_body")
+        records = self._first_eval_key(payload, EVAL_RECORD_KEYS)
+        if records is None and isinstance(payload, list):
+            records = payload
+        if not isinstance(records, list):
+            raise TokenizerError("eval batch must contain a records array", 400, "bad_records")
+        session = EVAL_STORE.get(session_id)
+        info = session.ingest(records)  # atomic; raises -> session untouched
+        info.setdefault("ignored_masked", info.get("ignored", 0))
+        self._send_json({"ok": True, "session_id": session.id, **info})
+
+    def _handle_eval_status(self, session_id: str):
+        session = EVAL_STORE.get(session_id)
+        self._send_json({"ok": True, **session.status()})
+
+    def _handle_eval_finalize(self, session_id: str):
+        session = EVAL_STORE.get(session_id)
+        self._send_json({"ok": True, **session.finalize()})
+
+    def _handle_eval_delete(self, session_id: str):
+        session = EVAL_STORE.delete(session_id)
+        self._send_json({"ok": True, "deleted": session.id, "remaining": len(EVAL_STORE.sessions)})
 
     def _handle_tokenize(self, get_query: bool = False):
         started = time.perf_counter()

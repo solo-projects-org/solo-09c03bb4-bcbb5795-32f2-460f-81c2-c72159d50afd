@@ -6,7 +6,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test:engine": "node ../tests/test_node_engine.mjs"
+    "test:engine": "node ../tests/test_node_engine.mjs",
+    "test:eval-cross": "node ../tests/eval_cross.mjs",
+    "bench:eval": "node --expose-gc ../tests/bench_eval.mjs"
   },
   "engines": {
     "node": ">=18"

@@ -637,32 +637,27 @@ function utf8ValidPrefixEnd(buf, len) {
   return len;
 }
 
-function tokenizeText(text, state, limit = null, byteLimit = null) {
-  if (typeof text !== "string") throw new TokenizerError("text must be a string", 400, "bad_text");
-  if (typeof limit === "boolean") {
-    throw new TokenizerError("limit must be a non-negative integer", 400, "bad_limit");
-  }
-  if (limit !== null && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0)) {
-    throw new TokenizerError("limit must be a non-negative integer", 400, "bad_limit");
-  }
-  if (byteLimit !== null && (typeof byteLimit !== "number" || !Number.isInteger(byteLimit) || byteLimit < 0)) {
-    throw new TokenizerError("byte_limit must be a non-negative integer", 400, "bad_limit");
-  }
+// Strict whole-buffer UTF-8 validity over [0, len). Returns true when every
+// byte belongs to a well-formed sequence fully contained in the span.
+function utf8IsValid(buf, len) {
+  return utf8ValidPrefixEnd(buf, len) === len;
+}
 
-  const bytes = Buffer.from(text, "utf8");
+// Core encode pipeline on a raw UTF-8 buffer. Returns records that partition
+// the buffer as {id, s, e} global byte intervals, special tokens matched first
+// (left-to-right / earliest start / longest) and ordinary segments BPE-merged.
+function encodeBufferToRecords(bytes, state) {
   const specials = state.specials;
   const table = state.table;
-
-  // Records partition the byte buffer: {id, s, e} global byte intervals.
   const records = [];
   const n = bytes.length;
   let pos = 0;
   let ordinaryStart = 0;
   const hasSpecials = specials.size > 0;
 
-  const flushOrdinary = (endChar) => {
-    if (endChar <= ordinaryStart) return;
-    const seg = bpeEncodeSegment(bytes, ordinaryStart, endChar, table);
+  const flushOrdinary = (end) => {
+    if (end <= ordinaryStart) return;
+    const seg = bpeEncodeSegment(bytes, ordinaryStart, end, table);
     for (const [tid, b, e] of seg) {
       records.push({ id: tid, s: ordinaryStart + b, e: ordinaryStart + e });
     }
@@ -677,22 +672,26 @@ function tokenizeText(text, state, limit = null, byteLimit = null) {
     ordinaryStart = pos;
   }
   flushOrdinary(n);
+  return records;
+}
 
+// Apply a token-count / byte-budget limit with whole-character rollback.
+// The retained records are repeatedly shortened while the concatenation of
+// their exact byte payloads is not valid UTF-8 ending on a character boundary.
+// Re-checking the *concatenation* (rather than the original buffer prefix)
+// matters when a merged token swallowed a continuation byte: dropping only the
+// token covering the raw-prefix defect can leave the retained payloads with an
+// internal hole, which is still illegal UTF-8 and must roll further back.
+// Returns {ids, kept, fallback, restoredEnd} where restoredEnd is the byte
+// offset in `bytes` up to which retained payloads decode (a character boundary).
+function truncateRecords(bytes, records, limit, byteLimit) {
   const total = records.length;
-  const inputChars = Array.from(text).length; // code points (matches Python len)
-  const inputBytes = n;
-
-  let ids;
-  let fallback = 0;
-  let restoredText;
-  let effectiveLimit = limit;
-  let byteLimited = false;
-
   if (limit === null && byteLimit === null) {
-    ids = records.map((r) => r.id);
-    restoredText = bytes.toString("utf8", 0, n);
-  } else if (byteLimit !== null && limit === null) {
-    byteLimited = true;
+    return { ids: records.map((r) => r.id), kept: total, fallback: 0, restoredEnd: bytes.length };
+  }
+
+  let candidate;
+  if (byteLimit !== null && limit === null) {
     const kept = [];
     let used = 0;
     for (const r of records) {
@@ -701,41 +700,78 @@ function tokenizeText(text, state, limit = null, byteLimit = null) {
       kept.push(r);
       used += ln;
     }
-    const candEnd = kept.length ? kept[kept.length - 1].e : 0;
-    const validEnd = utf8ValidPrefixEnd(bytes, candEnd);
-    let keepCount = kept.length;
-    if (validEnd < candEnd) {
-      let firstBad = kept.length;
-      for (let i = 0; i < kept.length; i++) {
-        if (kept[i].e > validEnd) { firstBad = i; break; }
-      }
-      keepCount = firstBad;
-      fallback = kept.length - keepCount;
-    }
-    ids = kept.slice(0, keepCount).map((r) => r.id);
-    restoredText = bytes.toString("utf8", 0, keepCount ? kept[keepCount - 1].e : 0);
-    effectiveLimit = null;
+    candidate = kept;
   } else {
     const capped = Math.max(0, Math.min(limit, total));
-    const candidate = records.slice(0, capped);
-    const candEnd = candidate.length ? candidate[candidate.length - 1].e : 0;
-    const validEnd = utf8ValidPrefixEnd(bytes, candEnd);
-    let keepCount = candidate.length;
-    if (validEnd < candEnd) {
-      let firstBad = candidate.length;
-      for (let i = 0; i < candidate.length; i++) {
-        if (candidate[i].e > validEnd) { firstBad = i; break; }
-      }
-      keepCount = firstBad;
-      fallback = candidate.length - keepCount;
-    }
-    ids = candidate.slice(0, keepCount).map((r) => r.id);
-    restoredText = bytes.toString("utf8", 0, keepCount ? candidate[keepCount - 1].e : 0);
+    candidate = records.slice(0, capped);
   }
 
+  let kept = candidate.length;
+  // Fixpoint: drop whole trailing tokens until the retained payload
+  // concatenation (the exact byte spans of the kept prefix) is strict,
+  // well-formed UTF-8 ending on a character boundary. The retained records are
+  // a prefix partition of the buffer, so their spans concatenate to exactly
+  // bytes[0 .. last.e). Re-validating the concatenation rather than the raw
+  // buffer prefix matters when a merged token swallowed a continuation byte:
+  // dropping only the token covering the raw defect can still leave illegal
+  // UTF-8 in the kept payloads, requiring further rollback.
+  while (kept > 0 && !utf8IsValid(bytes, candidate[kept - 1].e)) {
+    kept--;
+  }
+  const restoredEnd = kept > 0 ? candidate[kept - 1].e : 0;
+  const ids = candidate.slice(0, kept).map((r) => r.id);
+  return { ids, kept, fallback: candidate.length - kept, restoredEnd };
+}
+
+function tokenizeBuffer(bytes, state, limit = null, byteLimit = null) {
+  if (typeof limit === "boolean") {
+    throw new TokenizerError("limit must be a non-negative integer", 400, "bad_limit");
+  }
+  if (limit !== null && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0)) {
+    throw new TokenizerError("limit must be a non-negative integer", 400, "bad_limit");
+  }
+  if (byteLimit !== null && (typeof byteLimit !== "number" || !Number.isInteger(byteLimit) || byteLimit < 0)) {
+    throw new TokenizerError("byte_limit must be a non-negative integer", 400, "bad_byte_limit");
+  }
+  const records = encodeBufferToRecords(bytes, state);
+  const cut = truncateRecords(bytes, records, limit, byteLimit);
   return {
-    total, ids, fallback, restoredText, limit: effectiveLimit, byteLimited,
-    inputChars, inputBytes,
+    total: records.length,
+    ids: cut.ids,
+    fallback: cut.fallback,
+    restoredText: bytes.toString("utf8", 0, cut.restoredEnd),
+    limit,
+    byteLimited: byteLimit !== null && limit === null,
+    records,
+  };
+}
+
+// Return only the retained token ids of a buffer (lean path for the sliding
+// window evaluator; avoids the restored-text allocation).
+function tokenizeBufferIds(bytes, state, limit = null) {
+  const records = encodeBufferToRecords(bytes, state);
+  return truncateRecords(bytes, records, limit, null).ids;
+}
+
+function tokenizeText(text, state, limit = null, byteLimit = null) {
+  if (typeof text !== "string") throw new TokenizerError("text must be a string", 400, "bad_text");
+  if (typeof limit === "boolean") {
+    throw new TokenizerError("limit must be a non-negative integer", 400, "bad_limit");
+  }
+  if (limit !== null && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0)) {
+    throw new TokenizerError("limit must be a non-negative integer", 400, "bad_limit");
+  }
+  if (byteLimit !== null && (typeof byteLimit !== "number" || !Number.isInteger(byteLimit) || byteLimit < 0)) {
+    throw new TokenizerError("byte_limit must be a non-negative integer", 400, "bad_byte_limit");
+  }
+
+  const bytes = Buffer.from(text, "utf8");
+  const r = tokenizeBuffer(bytes, state, limit, byteLimit);
+  const inputChars = Array.from(text).length; // code points (matches Python len)
+  return {
+    total: r.total, ids: r.ids, fallback: r.fallback, restoredText: r.restoredText,
+    limit: r.limit, byteLimited: r.byteLimited,
+    inputChars, inputBytes: bytes.length,
   };
 }
 
@@ -777,4 +813,5 @@ module.exports = {
   TokenizerError, MergeTable, SpecialIndex, TokenizerState,
   buildMergeTable, normalizeSpecialEntries, tokenizeText, resultToDict,
   bpeEncodeSegment, pairKey, utf8ValidPrefixEnd,
+  encodeBufferToRecords, truncateRecords, tokenizeBuffer, tokenizeBufferIds,
 };
